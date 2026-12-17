@@ -242,10 +242,15 @@ async def test_password_reset(core4api):
     rv = await core4api.put("/core4/api/v1/login?email=test@user.com")
     assert rv.code == 200
 
+    # Das Reset-Token steht bewusst NICHT mehr im Log (wer das Log liest, koennte
+    # sonst das Passwort setzen). Es wird aus dem eingereihten Mail-Job gelesen.
     q = core4.queue.main.CoreQueue()
-    data = list(q.config.sys.log.find())
-    msg = [d for d in data if "send token [" in d["message"]][0]
-    token = re.search(r"token \[(.+?)\]", msg["message"]).groups()[0]
+    def _reset_token():
+        job = q.config.sys.queue.find_one(
+            {"name": {"$regex": "Email|Mail"}}, sort=[("_id", -1)])
+        assert job is not None, "kein Mail-Job eingereiht"
+        return (job.get("args") or {}).get("token")
+    token = _reset_token()
     rv = await core4api.put("/core4/api/v1/login?token=" + token + "&password=world")
     assert rv.code == 200
 
@@ -254,9 +259,7 @@ async def test_password_reset(core4api):
 
     rv = await core4api.put("/core4/api/v1/login?email=TEST@user.com")
     assert rv.code == 200
-    data = list(q.config.sys.log.find())
-    msg = [d for d in data if "send token [" in d["message"]][0]
-    token = re.search(r"token \[(.+?)\]", msg["message"]).groups()[0]
+    token = _reset_token()
     rv = await core4api.put("/core4/api/v1/login?token=" + token + "&password=world")
     assert rv.code == 200
 
@@ -265,9 +268,9 @@ async def test_password_reset(core4api):
 
     rv = await core4api.put("/core4/api/v1/login?email=TE.*@user.com")
     assert rv.code == 200
-    data = list(q.config.sys.log.find())
-    msg = [d for d in data if "send token [" in d["message"]]
-    assert len(msg) == 0
+    # kein Konto getroffen -> kein Mail-Job
+    assert q.config.sys.queue.count_documents(
+        {"name": {"$regex": "Email|Mail"}}) == 0
 
     core4api.token = None
     rv = await core4api.get("/core4/api/v1/login?username=user&password=password")
@@ -293,9 +296,13 @@ async def test_user_creation_chain(core4api):
     etag = rv.json()["data"]["etag"]
     assert rv.code == 200
 
-    data = list(q.config.sys.log.find())
-    msg = [d for d in data if "sent initial token [" in d["message"]][0]
-    token = re.search(r"initial token \[(.+?)\]", msg["message"]).groups()[0]
+    # Initial-Token aus dem Mail-Job lesen (nicht aus dem Log; dort steht es
+    # bewusst nicht mehr).
+    job = q.config.sys.queue.find_one(
+        {"name": {"$regex": "Email|Mail"}}, sort=[("_id", -1)])
+    assert job is not None, "kein Mail-Job eingereiht"
+    token = (job.get("args") or {}).get("token")
+    assert token, "kein Initial-Token im Job-Argument"
 
     core4api.token = None
     rv = await core4api.get("/core4/api/v1/login?username=user&password=world")

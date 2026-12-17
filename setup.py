@@ -35,6 +35,10 @@ setup(
         "pandas>=0.23",
         "motor==2.5.1",
         "passlib>=1.7",
+        "pyotp>=2.6,<3",  # TOTP (MFA); 2.11.2 ist die letzte py3.8-Linie
+        # Fernet verschluesselt das TOTP-Geheimnis. Obergrenze fuer py3.8:
+        # cryptography >=48 unterstuetzt 3.8 nicht mehr (47.0.0 ist die letzte).
+        "cryptography>=3.4,<48",
         "python-magic>=0.4",
         "docutils==0.16",
         "Sphinx>=1.8.2,<6",
