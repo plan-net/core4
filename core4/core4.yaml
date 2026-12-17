@@ -12,8 +12,10 @@ sys:
   handler: !connect mongodb://sys.handler
   job: !connect mongodb://sys.job
   journal: !connect mongodb://sys.journal
+  auth_audit: !connect mongodb://sys.auth_audit
   lock: !connect mongodb://sys.lock
   log: !connect mongodb://sys.log
+  mfa: !connect mongodb://sys.mfa
   queue: !connect mongodb://sys.queue
   # quota: !connect mongodb://sys.quota
   role: !connect mongodb://sys.role
@@ -117,6 +119,22 @@ api:
     refresh: 3600  # 1h
     algorithm: HS512
     secret: secret
+  mfa:
+    # Schluessel, mit dem das TOTP-Geheimnis verschluesselt gespeichert wird.
+    # BEWUSST ohne Standardwert: das Repository ist oeffentlich. Ohne gesetzten
+    # Schluessel ist die MFA-Einrichtung gesperrt (core4.util.mfa.MfaError).
+    secret_key: ~
+    issuer: core4
+    token_expiration: 300  # 5 min Zwischen-Token (Zweck "mfa")
+    enroll_expiration: 900  # 15 min Einrichtungs-Token (Zweck "enroll")
+    window: 1  # +/- 1 Zeitschritt (30 s) Drifttoleranz
+    max_attempts: 5
+    lockout: 900  # 15 min Sperre nach zu vielen Fehlversuchen
+    # Neu angelegte Personen-Konten (E-Mail+Passwort) automatisch auf
+    # enroll_required setzen, damit sie beim ersten Login 2FA einrichten
+    # muessen. Aus = Altverhalten (neuer Nutzer ohne 2FA). An beim
+    # Scharfschalten, damit niemand die Pflicht per Neuanlage umgeht.
+    require_new_users: False
   admin_username: admin
   admin_realname: admin user
   admin_password: admin  # must be set

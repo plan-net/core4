@@ -64,6 +64,34 @@
                     <c4-logo :dark="dark" class="logo-main"></c4-logo>
                   </v-card-title>
                   <v-card-text class="pt-2">
+                    <!-- Sicherheitshinweis + Info-Dialog -->
+                    <v-alert dense text color="primary" class="mb-4" style="font-size:13px;line-height:1.4">
+                      To protect your account and data, sign-in now requires a second factor in addition to
+                      your password.
+                      <a href="#" @click.prevent="infoDialog = true" class="primary--text">How it works</a>
+                    </v-alert>
+                    <v-dialog v-model="infoDialog" max-width="520">
+                      <v-card>
+                        <v-card-title class="subtitle-1">How does sign-in work?</v-card-title>
+                        <v-card-text class="body-2">
+                          <p>Sign-in needs two things: your password, and a six-digit one-time code that
+                            changes every 30 seconds.</p>
+                          <p><strong>You need an authenticator</strong> &mdash; a phone app (Microsoft or
+                            Google Authenticator) or a password manager with one-time codes (Bitwarden,
+                            1Password, KeePassXC). A phone is not required.</p>
+                          <p><strong>First time:</strong> scan the QR code (or type the shown secret) into
+                            your app, enter the code, click Activate. This one-time setup stays.</p>
+                          <p><strong>Every sign-in after that:</strong> enter the current code from your app
+                            and click Verify.</p>
+                          <p class="mb-0">Lost or changed your device? Ask your administrator to reset your
+                            2FA; you set it up again with a new QR code at the next sign-in.</p>
+                        </v-card-text>
+                        <v-card-actions>
+                          <v-spacer></v-spacer>
+                          <v-btn text color="primary" @click="infoDialog = false">Got it</v-btn>
+                        </v-card-actions>
+                      </v-card>
+                    </v-dialog>
                     <v-text-field outlined clearable clear-icon="mdi-close" label="Username" v-model="username"
                       :error-messages="errors.collect('Username')" data-vv-as="Username" :data-vv-name="'Username'"
                       v-validate="'required|min:3|auth'"></v-text-field>
@@ -71,14 +99,32 @@
                       :error-messages="errors.collect('Password')" data-vv-as="Password" data-vv-name="Password"
                       v-validate="'required|min:3|auth'" :append-icon="iconEye"
                       @click:append="passwordVisible = !passwordVisible" :type="passwordVisible ? 'text' : 'password'">
+                    </v-text-field>
+
+                    <!-- MFA: Einrichtung (enroll), nur wenn das Konto neu eingerichtet werden muss -->
+                    <div v-if="enrollRequired" class="text-center mt-2">
+                      <div class="subtitle-1 primary--text">Set up two-factor</div>
+                      <div class="caption mb-2">Scan with your authenticator app, then enter the code.</div>
+                      <div ref="qr" class="d-flex justify-center my-2"></div>
+                      <div class="caption">or enter this secret manually:</div>
+                      <code v-text="secret"></code>
+                    </div>
+
+                    <!-- MFA: Code-Eingabe (zweiter Faktor, oder Einrichtung bestaetigen) -->
+                    <v-text-field v-if="mfaRequired || enrollRequired" outlined
+                      label="Authenticator code" hint="6-digit code from your app" persistent-hint
+                      v-model="code" inputmode="numeric" maxlength="6" ref="code">
+                    </v-text-field>
+
+                    <v-alert v-if="message" dense text type="error" class="mt-2" v-text="message"></v-alert>
                   </v-card-text>
                   <v-card-actions>
                     <v-layout column>
-                      <v-btn class="mb-3" ref="button" color="primary" block :disabled="errors.any()" type="submit">
-                        Login
+                      <v-btn class="mb-3" ref="button" color="primary" block :disabled="errors.any()" type="submit"
+                        v-text="btnLabel">
                       </v-btn>
                       <div></div>
-                      <v-btn @click="toReset()" text block>Forgot password</v-btn>
+                      <v-btn v-if="!mfaRequired && !enrollRequired" @click="toReset()" text block>Forgot password</v-btn>
                     </v-layout>
                   </v-card-actions>
                 </v-card>
@@ -102,6 +148,7 @@
   </script>
   <script src="//cdnjs.cloudflare.com/ajax/libs/vee-validate/2.2.15/vee-validate.js"></script>
   <script src="//core4.bi.plan-net.com/assets/api/v1/cdn/core4ui/C4Logo.min.js"></script>
+  <script src="//cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
   <script>
     Vue.use(VeeValidate, {
       mode: "eager",
@@ -127,9 +174,19 @@
         return {
           //dialogLogin: true,
           passwordVisible: false,
+          infoDialog: false,
           errorLogin: false,
           username: null,
-          password: null
+          password: null,
+          code: null,
+          mfaRequired: false,
+          enrollRequired: false,
+          mfaToken: null,
+          enrollToken: null,
+          secret: null,
+          message: null,
+          mfaVerifyUrl: "{{ login_url }}".replace(/\/login\/?$/, "/mfa/verify"),
+          enrollVerifyUrl: "{{ login_url }}".replace(/\/login\/?$/, "/mfa/enroll/verify")
         };
       },
       computed: {
@@ -138,6 +195,9 @@
         },
         iconEye: function () {
           return this.passwordVisible ? 'mdi-eye-off' : 'mdi-eye'
+        },
+        btnLabel: function () {
+          return this.enrollRequired ? 'Activate' : (this.mfaRequired ? 'Verify' : 'Login');
         }
       },
       mounted() {
@@ -172,7 +232,7 @@
             })
             .catch(error => Promise.reject(error));
         },
-        onLogin() {
+        getNext() {
           function getParameterByName(name, url) {
             // URLSearchParams dont work here #  in next is cut off
             if (!url) url = window.location.href;
@@ -183,32 +243,80 @@
             if (!results[2]) return '';
             return decodeURIComponent(results[2].replace(/\+/g, ' '));
           }
+          return getParameterByName('next') || '/';
+        },
+        redirectWithToken(token) {
+          let next = this.getNext();
+          if (next != null) {
+            next += "?token=" + token;
+            this.$nextTick(function () {
+              window.location.assign(next);
+            });
+          }
+        },
+        handleLoginResult(val) {
+          // Die Anmeldung liefert entweder ein Vollzugriffs-Token, oder einen
+          // Zwischenschritt: Einrichtung (enroll) bzw. zweiter Faktor (mfa).
+          if (val && val.enroll_required) {
+            this.mfaToken = null;
+            this.enrollToken = val.enroll_token;
+            this.secret = val.secret;
+            this.enrollRequired = true;
+            this.$nextTick(() => { this.renderQr(val.provisioning_uri); this.focusCode(); });
+            return;
+          }
+          if (val && val.mfa_required) {
+            this.enrollToken = null;
+            this.mfaToken = val.mfa_token;
+            this.mfaRequired = true;
+            this.$nextTick(() => { this.focusCode(); });
+            return;
+          }
+          if (val && val.token) {
+            this.redirectWithToken(val.token);
+          }
+        },
+        focusCode() {
+          if (this.$refs.code && this.$refs.code.focus) this.$refs.code.focus();
+        },
+        renderQr(uri) {
+          if (!uri || !this.$refs.qr || typeof QRCode === 'undefined') return;
+          this.$refs.qr.innerHTML = '';
+          new QRCode(this.$refs.qr, { text: uri, width: 180, height: 180 });
+        },
+        mfaVerify() {
+          this.message = null;
+          var instance = axios.create();
+          delete instance.defaults.headers.common['Authorization'];
+          instance.post(this.mfaVerifyUrl, { mfa_token: this.mfaToken, code: this.code })
+            .then(result => { this.redirectWithToken(result.data.data.token); })
+            .catch(() => { this.message = "Wrong or expired code. Please try again."; this.code = null; });
+        },
+        enrollVerify() {
+          this.message = null;
+          var instance = axios.create();
+          delete instance.defaults.headers.common['Authorization'];
+          instance.post(this.enrollVerifyUrl, { enroll_token: this.enrollToken, code: this.code })
+            .then(result => { this.redirectWithToken(result.data.data.token); })
+            .catch(() => { this.message = "Wrong code. Check your app's clock and try again."; this.code = null; });
+        },
+        onLogin() {
+          // Im Code-Schritt schickt derselbe Button den zweiten Faktor bzw.
+          // schliesst die Einrichtung ab, statt erneut das Passwort zu senden.
+          if (this.enrollRequired) { this.enrollVerify(); return; }
+          if (this.mfaRequired) { this.mfaVerify(); return; }
           this.$refs.button.$el.focus();
           this.errorLogin = false;
           this.$validator.validateAll().then(valid => {
-            console.log(valid, 'valid');
-            
             if (valid) {
-
-
               this.login().then(
-                val => {
-                  let next = getParameterByName('next') || '/'
-                  if (next != null) {
-                    next += "?token=" + val.token;
-                    this.$nextTick(function () {
-                      window.location.assign(next);
-                    });
-                  }
-                },
+                val => { this.handleLoginResult(val); },
                 error => {
                   this.errorLogin = true;
                   this.$validator.validateAll();
                 }
               );
             }
-
-
           })
         }
       }

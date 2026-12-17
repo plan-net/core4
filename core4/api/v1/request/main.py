@@ -20,6 +20,8 @@ import re
 
 import core4.const
 import core4.error
+import core4.util.authaudit
+import core4.util.mfa
 import core4.util.node
 import dateutil.parser
 import jwt
@@ -247,13 +249,38 @@ class CoreBaseHandler(CoreBase):
         if token:
             payload = self.parse_token(token)
             username = payload.get("name")
+            # Zweck pruefen: nur ein volles Zugangs-Token oeffnet geschuetzte
+            # Endpunkte. Zwischen-Tokens (mfa/enroll) und das Reset-Token duerfen
+            # das NICHT, obwohl sie mit demselben Schluessel signiert sind.
+            # Fehlt der Zweck (Altbestand), gilt "access".
+            purpose = payload.get("purpose", "access")
+            amr = payload.get("amr")
+            if username and purpose != "access":
+                self.logger.warning(
+                    "rejected token for [%s] from [%s]: purpose [%s] is not access",
+                    username, source[1] if source else "?", purpose)
+                username = None
             if username:
-                username = re.compile(username, re.IGNORECASE)
+                username = re.compile("^" + re.escape(username) + "$", re.IGNORECASE)
                 user = await CoreRole.find_one(name=username)
                 if user is None:
                     self.logger.warning(
                         "failed to load [%s] by [%s] from [%s]", username,
                         *source)
+                elif core4.util.mfa.revoked(
+                        await self.load_mfa(user), payload.get("timestamp")):
+                    # Admin hat das Konto zwangsabgemeldet: Tokens, die vor der
+                    # Sperrmarke ausgestellt wurden, gelten nicht mehr.
+                    self.logger.warning(
+                        "rejected token for [%s]: revoked (forced logout)",
+                        user.name)
+                elif not await self.verify_mfa(user, amr):
+                    # Konto verlangt MFA, aber das Token traegt keinen zweiten
+                    # Faktor (z. B. ein altes, reines Passwort-Token nach dem
+                    # Einschalten von mfa_required). Abweisen.
+                    self.logger.warning(
+                        "rejected token for [%s]: missing second factor (amr %s)",
+                        user.name, amr)
                 else:
                     self.token_exp = datetime.datetime.fromtimestamp(
                         payload["exp"])
@@ -261,7 +288,9 @@ class CoreBaseHandler(CoreBase):
                     if (core4.util.node.now()
                         - datetime.datetime.fromtimestamp(
                                 payload["timestamp"])).total_seconds() > renew:
-                        token = self.create_token(user.name)
+                        # amr des alten Tokens uebernehmen, damit das erneuerte
+                        # Token seinen Zweitfaktor-Nachweis behaelt.
+                        token = self.create_token(user.name, amr=amr)
                         self.logger.debug("refresh token [%s] to [%s]",
                                           user.name, self.token_exp)
                     self.logger.debug(
@@ -269,9 +298,10 @@ class CoreBaseHandler(CoreBase):
                         "expiring [%s]", user.name, *source, self.token_exp)
                     self.set_secure_cookie("token", token)
                     # self.set_header("token", token)
+                    await self._audit_auth(user.name, source, amr)
                     return user
         elif username and password:
-            username = re.compile(username, re.IGNORECASE)
+            username = re.compile("^" + re.escape(username) + "$", re.IGNORECASE)
             try:
                 user = await CoreRole.find_one(name=username)
             except Exception:
@@ -279,28 +309,89 @@ class CoreBaseHandler(CoreBase):
                     "failed to load [%s] by [%s] from [%s]", username, *source)
             else:
                 if user and user.verify_password(password):
+                    mfa_doc = await self.load_mfa(user)
+                    if (core4.util.mfa.requires_mfa(mfa_doc)
+                            or core4.util.mfa.enroll_pending(mfa_doc)):
+                        # Passwort stimmt, aber das Konto verlangt einen zweiten
+                        # Faktor oder muss ihn erst einrichten. Fail closed:
+                        # KEIN Zugriff ueber das reine Passwort, auch nicht an
+                        # einem geschuetzten Endpunkt. Den Nutzer nur vormerken,
+                        # damit /login ein Zwischen- oder Einrichtungs-Token
+                        # ausgeben kann. Kein user.login() hier.
+                        self.mfa_pending = user
+                        self.mfa_doc = mfa_doc
+                        self.logger.debug(
+                            "password ok for [%s], second factor required",
+                            user.name)
+                        return None
                     self.token_exp = None
                     self.logger.debug(
                         "successfully loaded [%s] by [%s] from [%s]",
                         username, *source)
                     await user.login()
+                    await self._audit_auth(user.name, source, None)
                     return user
         return None
 
-    def create_token(self, username):
+    async def _audit_auth(self, name, source, amr):
+        """
+        Record how an account authenticated (see :mod:`core4.util.authaudit`).
+        Must never break authentication, so failures are swallowed.
+        """
+        try:
+            method = core4.util.authaudit.method_of(
+                source[1] if source else None)
+            await core4.util.authaudit.record(
+                self.config.sys.auth_audit.connect_async(), name, method, amr)
+        except Exception:
+            self.logger.warning("auth audit failed for [%s]", name)
+
+    async def load_mfa(self, user):
+        """
+        Load the ``sys.mfa`` document for a :class:`.CoreRole` or ``None``.
+        """
+        coll = self.config.sys.mfa.connect_async()
+        return await core4.util.mfa.load(coll, user._id)
+
+    async def verify_mfa(self, user, amr):
+        """
+        Verify that a token is good enough for this account's MFA setting.
+
+        :param amr: the token's ``amr`` claim (list or ``None``)
+        :return: ``True`` if the account needs no second factor, or the token
+            proves one; ``False`` if MFA is required but not proven.
+        """
+        mfa_doc = await self.load_mfa(user)
+        if not core4.util.mfa.requires_mfa(mfa_doc):
+            return True
+        return bool(amr) and bool(
+            set(amr) & core4.util.mfa.SECOND_FACTOR_AMR)
+
+    def create_token(self, username, purpose="access", amr=None):
         """
         Creates the authorization token using JSON web tokens (see :mod:`jwt`)
         and sets the required headers and cookie. The token expiration time can
         be set with core4 config key ``api.token.expiration``.
 
         :param username: to be packaged into the web token
+        :param purpose: token purpose, defaults to ``"access"`` (full access).
+                        Intermediate tokens use ``"mfa"`` or ``"enroll"`` and do
+                        not open protected endpoints (see :meth:`.verify_user`).
+        :param amr: authentication methods reference, a list such as
+                    ``["pwd"]`` or ``["pwd", "otp"]``. Accounts with
+                    ``mfa_required`` only accept tokens carrying a second
+                    factor (see :meth:`.verify_user`). Carried through token
+                    refresh so a refreshed token keeps its second-factor proof.
         :return: JSON web token (str)
         """
         secs = self.config.api.token.expiration
         payload = {
             'name': username,
+            'purpose': purpose,
             'timestamp': core4.util.node.now().timestamp()
         }
+        if amr is not None:
+            payload['amr'] = amr
         token = self.create_jwt(secs, payload)
         self.set_secure_cookie("token", token)
         self.set_header("token", token)

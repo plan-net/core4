@@ -10,6 +10,8 @@ import re
 
 import core4.queue.helper.functool
 import core4.queue.helper.job
+import core4.util.mfa
+import core4.util.node
 from core4.api.v1.request.main import CoreRequestHandler
 from core4.api.v1.request.role.model import CoreRole
 from core4.api.v1.request.store import CoreStore
@@ -44,9 +46,9 @@ class LoginHandler(CoreRequestHandler):
             if login:
                 return self.render("template/login.html", **params)
             return self.render("template/reset.html", **params)
-        token = await self._login()
-        if token:
-            return self.reply({"token": token})
+        data = await self._login()
+        if data:
+            return self.reply(data)
         self.set_status(401)
         self.write_error(401)
 
@@ -108,11 +110,9 @@ class LoginHandler(CoreRequestHandler):
             >>> get("http://localhost:5001/core4/api/profile", headers=h)
             <Response [200]>
         """
-        token = await self._login()
-        if token:
-            return self.reply({
-                "token": token
-            })
+        data = await self._login()
+        if data:
+            return self.reply(data)
         self.set_status(401)
         self.write_error(401)
         # raise HTTPError(401)
@@ -120,11 +120,61 @@ class LoginHandler(CoreRequestHandler):
     async def _login(self):
         user = await self.verify_user()
         if user:
-            token = self.create_token(user.name)
+            token = self.create_token(user.name, amr=["pwd"])
             self.current_user = user.name
             # await user.login()
-            return token
-        return None
+            return {"token": token}
+        # Passwort stimmte, aber das Konto verlangt einen zweiten Faktor oder
+        # muss ihn erst einrichten. verify_user hat den Nutzer vorgemerkt und
+        # KEIN volles Token vergeben.
+        pending = getattr(self, "mfa_pending", None)
+        if pending is None:
+            return None
+        mfa_doc = getattr(self, "mfa_doc", None)
+        if core4.util.mfa.enroll_pending(mfa_doc):
+            return await self._start_enrollment(pending)
+        # Zweiter Faktor vorhanden: kurzlebiges Zwischen-Token (Zweck "mfa",
+        # kein Cookie, kein token-Header). Der Code wird an /mfa/verify gegen
+        # ein volles Zugangs-Token getauscht.
+        secs = self.config.api.mfa.token_expiration
+        mfa_token = self.create_jwt(
+            secs, {"name": pending.name, "purpose": "mfa"})
+        self.logger.info("issued mfa token for user [%s]", pending.name)
+        return {"mfa_required": True, "mfa_token": mfa_token}
+
+    async def _start_enrollment(self, user):
+        # Erst-Einrichtung auf der Login-Seite: ein frisches TOTP-Geheimnis
+        # erzeugen, als "pending" (enrolled=False) ablegen und zusammen mit
+        # einem kurzlebigen Einrichtungs-Token (Zweck "enroll") an die Seite
+        # geben. Bestaetigt wird an /mfa/enroll/verify.
+        secret_key = self.config.api.mfa.secret_key
+        try:
+            totp_secret = core4.util.mfa.new_totp_secret()
+            enc = core4.util.mfa.encrypt_secret(secret_key, totp_secret)
+        except core4.util.mfa.MfaError as exc:
+            self.logger.error("mfa enrollment not possible: %s", exc)
+            raise HTTPError(500, "MFA is not configured on this server")
+        coll = self.config.sys.mfa.connect_async()
+        now = core4.util.node.mongo_now()
+        await coll.update_one(
+            {"_id": user._id},
+            {"$set": {"totp_secret": enc, "enrolled": False,
+                      "last_step": 0, "attempts": 0, "locked_until": None,
+                      "updated": now},
+             "$setOnInsert": {"created": now}},
+            upsert=True)
+        secs = self.config.api.mfa.enroll_expiration
+        enroll_token = self.create_jwt(
+            secs, {"name": user.name, "purpose": "enroll"})
+        uri = core4.util.mfa.provisioning_uri(
+            totp_secret, user.name, self.config.api.mfa.issuer)
+        self.logger.info("started mfa enrollment for user [%s]", user.name)
+        return {
+            "enroll_required": True,
+            "enroll_token": enroll_token,
+            "provisioning_uri": uri,
+            "secret": totp_secret,
+        }
 
     async def put(self):
         """
@@ -188,7 +238,7 @@ class LoginHandler(CoreRequestHandler):
     async def _start_password_reset(self, email):
         # internal method to create and send the password reset token
         self.logger.debug("enter password reset for [%s]", email)
-        email = re.compile(email, re.IGNORECASE)
+        email = email.lower()
         user = await CoreRole().find_one(email=email)
         if user is None:
             self.logger.warning("email [%s] not found", email)
@@ -199,6 +249,7 @@ class LoginHandler(CoreRequestHandler):
             payload = {
                 'email': email,
                 'name': username,
+                'purpose': 'reset',
             }
             token = self.create_jwt(secs, payload)
             # self._send_mail(email, user.realname, token)
@@ -211,21 +262,31 @@ class LoginHandler(CoreRequestHandler):
                 token=token,
                 username=user.name
             )
-            self.logger.info("send token [%s] to user [%s] at [%s]",
-                             token, username, email)
+            # Token nie loggen: wer das Log lesen kann, koennte sonst das Passwort setzen
+            self.logger.info("sent password reset to user [%s] at [%s]",
+                             username, email)
         self.reply(None)
 
     async def _finish_password_reset(self, token, password):
         # internal method to set the updated password
         payload = self.parse_token(token)
-        try:
-            username = payload["name"]
-            username = re.compile(username, re.IGNORECASE)
-            user = await CoreRole().find_one(name=username)
-        except:
-            self.logger.warning("user [%s] not found", payload["name"])
+        # Nur das Reset-Token (Zweck "reset") darf ein Passwort setzen. Ein
+        # volles Zugangs-Token (oder ein mfa/enroll-Token) wird abgewiesen,
+        # sonst koennte jeder Angemeldete mit seinem Token ein Passwort neu
+        # setzen. Ein abgelaufenes Token liefert {} -> kein Name -> 401.
+        if payload.get("purpose") != "reset":
+            self.logger.warning("rejected password reset: token purpose [%s]",
+                                payload.get("purpose"))
+            raise HTTPError(401)
+        name = payload.get("name")
+        if not name:
+            raise HTTPError(401)
+        username = re.compile("^" + re.escape(name) + "$", re.IGNORECASE)
+        user = await CoreRole().find_one(name=username)
+        if user is None:
+            self.logger.warning("user [%s] not found", name)
+            raise HTTPError(401)
         user.password = password
         await user.save()
-        self.logger.debug(
-            "finish password reset for user [%s]", payload["name"])
+        self.logger.debug("finish password reset for user [%s]", name)
         self.reply("OK")
