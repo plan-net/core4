@@ -64,6 +64,34 @@
                     <c4-logo :dark="dark" class="logo-main"></c4-logo>
                   </v-card-title>
                   <v-card-text class="pt-2">
+                    <!-- Sicherheitshinweis + Info-Dialog -->
+                    <v-alert dense text color="primary" class="mb-4" style="font-size:13px;line-height:1.4">
+                      To protect your account and data, sign-in now requires a second factor in addition to
+                      your password.
+                      <a href="#" @click.prevent="infoDialog = true" class="primary--text">How it works</a>
+                    </v-alert>
+                    <v-dialog v-model="infoDialog" max-width="520">
+                      <v-card>
+                        <v-card-title class="subtitle-1">How does sign-in work?</v-card-title>
+                        <v-card-text class="body-2">
+                          <p>Sign-in needs two things: your password, and a six-digit one-time code that
+                            changes every 30 seconds.</p>
+                          <p><strong>You need an authenticator</strong> &mdash; a phone app (Microsoft or
+                            Google Authenticator) or a password manager with one-time codes (Bitwarden,
+                            1Password, KeePassXC). A phone is not required.</p>
+                          <p><strong>First time:</strong> scan the QR code (or type the shown secret) into
+                            your app, enter the code, click Activate. This one-time setup stays.</p>
+                          <p><strong>Every sign-in after that:</strong> enter the current code from your app
+                            and click Verify.</p>
+                          <p class="mb-0">Lost or changed your device? Ask your administrator to reset your
+                            2FA; you set it up again with a new QR code at the next sign-in.</p>
+                        </v-card-text>
+                        <v-card-actions>
+                          <v-spacer></v-spacer>
+                          <v-btn text color="primary" @click="infoDialog = false">Got it</v-btn>
+                        </v-card-actions>
+                      </v-card>
+                    </v-dialog>
                     <v-text-field outlined clearable clear-icon="mdi-close" label="Username" v-model="username"
                       :error-messages="errors.collect('Username')" data-vv-as="Username" :data-vv-name="'Username'"
                       v-validate="'required|min:3|auth'"></v-text-field>
@@ -146,6 +174,7 @@
         return {
           //dialogLogin: true,
           passwordVisible: false,
+          infoDialog: false,
           errorLogin: false,
           username: null,
           password: null,
