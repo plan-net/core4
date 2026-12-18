@@ -437,6 +437,10 @@ class CoreBaseHandler(CoreBase):
             raise HTTPError(500, "signature verification failed")
         except jwt.ExpiredSignatureError:
             return {}
+        except jwt.DecodeError:
+            # defektes/leeres Token (z.B. "Bearer undefined", "Not enough
+            # segments") -> als nicht angemeldet behandeln, nicht mit 500 crashen
+            return {}
 
     def log_exception(self, typ, value, tb):
         """

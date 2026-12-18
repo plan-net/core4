@@ -254,6 +254,13 @@
             });
           }
         },
+        storeAndRedirect(data) {
+          // Nach dem zweiten Faktor dasselbe wie login(): die Nutzdaten (mit
+          // Token) in localStorage ablegen, damit die App ein gueltiges Token
+          // hat (sonst sendet sie "Bearer undefined"), dann weiterleiten.
+          try { window.localStorage.setItem("user", JSON.stringify(data)); } catch (e) {}
+          this.redirectWithToken(data && data.token);
+        },
         handleLoginResult(val) {
           // Die Anmeldung liefert entweder ein Vollzugriffs-Token, oder einen
           // Zwischenschritt: Einrichtung (enroll) bzw. zweiter Faktor (mfa).
@@ -289,7 +296,7 @@
           var instance = axios.create();
           delete instance.defaults.headers.common['Authorization'];
           instance.post(this.mfaVerifyUrl, { mfa_token: this.mfaToken, code: this.code })
-            .then(result => { this.redirectWithToken(result.data.data.token); })
+            .then(result => { this.storeAndRedirect(result.data.data); })
             .catch(() => { this.message = "Wrong or expired code. Please try again."; this.code = null; });
         },
         enrollVerify() {
@@ -297,7 +304,7 @@
           var instance = axios.create();
           delete instance.defaults.headers.common['Authorization'];
           instance.post(this.enrollVerifyUrl, { enroll_token: this.enrollToken, code: this.code })
-            .then(result => { this.redirectWithToken(result.data.data.token); })
+            .then(result => { this.storeAndRedirect(result.data.data); })
             .catch(() => { this.message = "Wrong code. Check your app's clock and try again."; this.code = null; });
         },
         onLogin() {
